@@ -788,10 +788,15 @@ class SoulLinkHubApp:
         guest_rom = entry.get("rom", "")
 
         if not guest_rom or not os.path.exists(guest_rom):
-            guest_rom = filedialog.askopenfilename(
-                title=f"[{run_name}] Select YOUR ROM (Save: {slug}_P2_online.sav)",
-                filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*"))
-            )
+            try:
+                from launch_soullink import pick_file
+                guest_rom = pick_file(
+                    title=f"[{run_name}] Select YOUR ROM (Save: {slug}_P2_online.sav)",
+                    filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
+            except Exception:
+                guest_rom = filedialog.askopenfilename(
+                    title=f"[{run_name}] Select YOUR ROM (Save: {slug}_P2_online.sav)",
+                    filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
             if not guest_rom:
                 self.guest_mgba_launched = False
                 return
@@ -826,15 +831,15 @@ class SoulLinkHubApp:
             print(f"[SoulLink] Could not prepare the guest save folder: {exc}")
 
         if self.is_mac:
-            app_bundle = None
-            if ".app/Contents/MacOS/" in mgba_exe:
-                prefix, _ = mgba_exe.split(".app/Contents/MacOS/", 1)
-                app_bundle = prefix + ".app"
-            if app_bundle:
-                subprocess.Popen(["open", "-n", "-a", app_bundle, guest_rom, "--args", "-C", f"savegamePath={guest_save}"], start_new_session=True)
-            else:
-                subprocess.Popen([mgba_exe, "-C", f"savegamePath={guest_save}", guest_rom], start_new_session=True)
-            threading.Thread(target=self._mac_post_launch_lua, args=(lua_script,), daemon=True).start()
+            try:
+                from launch_soullink import mac_start_game, resolve_mgba_binary
+                sw = self.root.winfo_screenwidth()
+                sh = max(650, self.root.winfo_screenheight() - 60)
+                threading.Thread(
+                    target=mac_start_game, daemon=True,
+                    args=(resolve_mgba_binary(mgba_exe), guest_rom, guest_save, lua_script, 0, 28, max(400, sw - 580), sh)).start()
+            except Exception as exc:
+                print(f"[SoulLink] Could not start mGBA: {exc}")
         else:
             subprocess.Popen([mgba_exe, "-C", f"savegamePath={guest_save}", guest_rom], start_new_session=True)
             try:

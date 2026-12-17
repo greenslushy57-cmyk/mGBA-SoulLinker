@@ -9,6 +9,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 
 IS_MAC = (sys.platform == "darwin")
 IS_WIN = (sys.platform == "win32")
+UI_FONT = "Helvetica Neue" if IS_MAC else "Segoe UI"
 
 try:
     if IS_WIN:
@@ -36,6 +37,36 @@ PROFILES_FILE = os.path.join(PROFILES_DIR, "profiles.json")
 def sanitize_filename(name):
     cleaned = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in name.strip())
     return cleaned.strip("_") or "Default_Run"
+
+
+def mac_notice(text):
+    """A message box that does not go through Tk's own dialogs."""
+    try:
+        safe = text.replace("\\", "\\\\").replace('"', '\\"')
+        subprocess.run(["osascript", "-e", f'display dialog "{safe}" buttons {{"OK"}} default button "OK"'], check=False)
+    except Exception:
+        print(text)
+
+
+def pick_file(title="", filetypes=None, initialdir=None, app=False):
+    """File picker. On a Mac it uses the system picker through osascript, since Tk's own picker can crash there."""
+    if IS_MAC:
+        try:
+            safe = title.replace("\\", "\\\\").replace('"', '\\"')
+            where = f' default location (POSIX file "{initialdir}")' if initialdir and os.path.isdir(initialdir) else ""
+            kind = ' of type {"com.apple.application-bundle"}' if app else ""
+            script = f'tell application "System Events"\nactivate\nPOSIX path of (choose file with prompt "{safe}"{kind}{where})\nend tell'
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            if r.returncode == 0:
+                return r.stdout.strip()
+            if "-128" in r.stderr:          # the person pressed Cancel
+                return ""
+        except Exception:
+            pass
+    kw = {"title": title}
+    if filetypes and not IS_MAC: kw["filetypes"] = filetypes
+    if initialdir: kw["initialdir"] = initialdir
+    return filedialog.askopenfilename(**kw)
 
 
 def resolve_mgba_binary(path):
@@ -122,42 +153,182 @@ def get_window_dpi_scale(hwnd):
         return 1.0
 
 
-def load_lua_mac(lua_script):
-    try:
-        subprocess.run(["pbcopy"], input=lua_script.encode("utf-8"), check=False)
-    except Exception:
-        pass
-    applescript = '''
-    tell application "mGBA" to activate
-    delay 0.6
+class MacAX:
+    """Controls one specific process through the macOS Accessibility API.
+    System Events cannot be used to pick the window: both emulators are called mGBA, and it may resolve a
+    "unix id" lookup back to the name, which always means the first one."""
+    def __init__(self, pid):
+        import ctypes as c
+        self.c = c
+        cf = self.cf = c.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        ax = self.ax = c.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        P = c.c_void_p
+        def sig(fn, res, *args): fn.restype, fn.argtypes = res, list(args)
+        sig(cf.CFStringCreateWithCString, P, P, c.c_char_p, c.c_uint32)
+        sig(cf.CFStringGetCString, c.c_bool, P, c.c_char_p, c.c_long, c.c_uint32)
+        sig(cf.CFStringGetTypeID, c.c_ulong)
+        sig(cf.CFGetTypeID, c.c_ulong, P)
+        sig(cf.CFArrayGetCount, c.c_long, P)
+        sig(cf.CFArrayGetValueAtIndex, P, P, c.c_long)
+        sig(cf.CFBooleanGetValue, c.c_bool, P)
+        sig(ax.AXIsProcessTrusted, c.c_bool)
+        sig(ax.AXUIElementCreateApplication, P, c.c_int32)
+        sig(ax.AXUIElementCopyAttributeValue, c.c_int32, P, P, c.POINTER(P))
+        sig(ax.AXUIElementSetAttributeValue, c.c_int32, P, P, P)
+        sig(ax.AXUIElementPerformAction, c.c_int32, P, P)
+        sig(ax.AXUIElementSetMessagingTimeout, c.c_int32, P, c.c_float)
+        sig(ax.AXValueCreate, P, c.c_uint32, P)
+        if not ax.AXIsProcessTrusted():
+            raise RuntimeError("Accessibility access is not allowed for this app")
+        # The few CF objects made here are never released; that is negligible for a launcher.
+        self.app = ax.AXUIElementCreateApplication(pid)
+        ax.AXUIElementSetMessagingTimeout(self.app, 2.0)
+
+    def text(self, value):
+        return self.cf.CFStringCreateWithCString(None, value.encode("utf-8"), 0x08000100)
+
+    def get(self, element, name):
+        out = self.c.c_void_p()
+        err = self.ax.AXUIElementCopyAttributeValue(element, self.text(name), self.c.byref(out))
+        return out.value if err == 0 else None
+
+    def items(self, element, name):
+        array = self.get(element, name)
+        if not array: return []
+        return [self.cf.CFArrayGetValueAtIndex(array, i) for i in range(self.cf.CFArrayGetCount(array))]
+
+    def title(self, element):
+        value = self.get(element, "AXTitle")
+        if not value or self.cf.CFGetTypeID(value) != self.cf.CFStringGetTypeID(): return ""
+        buf = self.c.create_string_buffer(1024)
+        return buf.value.decode("utf-8") if self.cf.CFStringGetCString(value, buf, 1024, 0x08000100) else ""
+
+    def flag(self, element, name):
+        value = self.get(element, name)
+        return bool(value) and self.cf.CFBooleanGetValue(value)
+
+    def set_flag(self, element, name, on):
+        boolean = self.c.c_void_p.in_dll(self.cf, "kCFBooleanTrue" if on else "kCFBooleanFalse")
+        self.ax.AXUIElementSetAttributeValue(element, self.text(name), boolean)
+
+    def set_pair(self, element, name, kind, a, b):
+        """kind 1 = a point (position), 2 = a size."""
+        pair = (self.c.c_double * 2)(a, b)
+        value = self.ax.AXValueCreate(kind, self.c.byref(pair))
+        self.ax.AXUIElementSetAttributeValue(element, self.text(name), value)
+
+    def press(self, element):
+        err = self.ax.AXUIElementPerformAction(element, self.text("AXPress"))
+        if err not in (0, -25204):          # -25204: no reply yet, normal when the press opens a dialog
+            raise RuntimeError(f"Could not press a button or menu item (error {err})")
+
+    def wait(self, find, what, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end:
+            found = find()
+            if found: return found
+            time.sleep(0.2)
+        raise RuntimeError(f"Timed out waiting for {what}")
+
+    def window(self, scripting=False):
+        for w in self.items(self.app, "AXWindows"):
+            if (self.title(w) == "Scripting") == scripting: return w
+        return None
+
+    def front(self, window):
+        def is_front():
+            self.set_flag(self.app, "AXFrontmost", True)
+            return self.flag(self.app, "AXFrontmost")
+        self.wait(is_front, "that mGBA window to come to the front", 5)
+        self.ax.AXUIElementPerformAction(window, self.text("AXRaise"))
+        time.sleep(0.4)
+
+    def menu(self, menu_name, item_name):
+        clean = lambda t: t.replace("\u2026", "").rstrip(". ").lower()
+        def find():
+            bar = self.get(self.app, "AXMenuBar")
+            for top in (self.items(bar, "AXChildren") if bar else []):
+                if clean(self.title(top)) != clean(menu_name): continue
+                for sub in self.items(top, "AXChildren"):
+                    for item in self.items(sub, "AXChildren"):
+                        if clean(self.title(item)) == clean(item_name): return item
+            return None
+        self.press(self.wait(find, f"the menu item {menu_name} > {item_name}"))
+
+
+def load_lua_mac(lua_script, pid):
+    """Loads the script into the mGBA with this process id. Needs Accessibility permission.
+    The path is typed, not pasted, and replaces whatever the file dialog had pre-filled (mGBA remembers its last script)."""
+    typed = os.path.abspath(lua_script).replace("\\", "\\\\").replace('"', '\\"')
+    keys = f'''
     tell application "System Events"
-        tell process "mGBA"
-            click menu item "Scripting..." of menu "Tools" of menu bar 1
-            delay 0.7
-            click menu item "Load script..." of menu "File" of menu bar 1
-            delay 0.7
-            keystroke "g" using {command down, shift down}
-            delay 0.5
-            keystroke "v" using {command down}
-            delay 0.3
-            keystroke return
-            delay 0.5
-            keystroke return
-            delay 0.5
-            if exists window "Scripting" then
-                try
-                    perform action "AXPress" of (first button of window "Scripting" whose subrole is "AXCloseButton")
-                on error
-                    keystroke "w" using {command down}
-                end try
-            end if
-        end tell
+        keystroke "g" using {{command down, shift down}}
+        delay 0.6
+        keystroke "a" using {{command down}}
+        keystroke "{typed}"
+        delay 0.4
+        keystroke return
+        delay 0.7
+        keystroke return
     end tell
     '''
     try:
-        subprocess.run(["osascript", "-e", applescript], check=False)
-    except Exception:
-        pass
+        mg = MacAX(pid)
+        mg.front(mg.wait(mg.window, "the mGBA window"))
+        mg.menu("Tools", "Scripting...")
+        scripting = mg.wait(lambda: mg.window(scripting=True), "the Scripting window")
+        mg.front(scripting)
+        mg.menu("File", "Load script...")
+        time.sleep(0.9)
+        if not mg.flag(mg.app, "AXFrontmost"):
+            raise RuntimeError("Another window took focus before the path could be typed")
+        r = subprocess.run(["osascript", "-e", keys], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip() or "osascript failed")
+        time.sleep(0.5)
+        scripting = mg.window(scripting=True)
+        close = mg.get(scripting, "AXCloseButton") if scripting else None
+        if close: mg.press(close)
+        return ""
+    except Exception as e:
+        print("Loading the script failed:", e)
+        return str(e) or "unknown error"
+
+
+def mac_place(pid, x, y, w=None, h=None):
+    """Move (and optionally resize) the window of one process once it exists."""
+    try:
+        mg = MacAX(pid)
+        win = mg.wait(mg.window, "a window", 15)
+        if mg.flag(win, "AXFullScreen"):
+            mg.set_flag(win, "AXFullScreen", False)
+            time.sleep(1.3)
+        for _ in range(2):                  # again, in case the app restores its own position while opening
+            mg.set_pair(win, "AXPosition", 1, x, y)
+            if w: mg.set_pair(win, "AXSize", 2, w, h)
+            time.sleep(0.4)
+    except Exception as e:
+        print("Could not place a window:", e)
+
+
+
+def mac_start_game(mgba, rom, save, lua_script, x, y, w, h):
+    """Starts one mGBA, moves it into place and loads the script into that exact window. Returns the process."""
+    proc = subprocess.Popen([mgba, "-C", f"savegamePath={save}", "-C", "fullscreen=0", rom], start_new_session=True)
+    mac_place(proc.pid, x, y, w, h)
+    time.sleep(1.0)
+    script = prepare_instance_script(lua_script, save)
+    err = load_lua_mac(script, proc.pid)
+    if err:
+        try: subprocess.run(["pbcopy"], input=script.encode("utf-8"), check=False)
+        except Exception: pass
+        perm = "-1743" in err or "-25211" in err or "assistive" in err.lower() or "not allowed" in err.lower()
+        why = ("macOS is blocking this app from controlling mGBA. In System Settings > Privacy & Security, remove this app from "
+               "Accessibility and Automation, add it again and turn both on, then quit and reopen it."
+               if perm else "The automatic load failed.")
+        mac_notice(f"{why}\n\nDetails: {err[:300]}\n\nLoad {os.path.basename(script)} by hand in this mGBA window. The path is copied.")
+    time.sleep(1.0)
+    return proc
 
 
 def get_mgba_down_key():
@@ -190,9 +361,6 @@ def get_mgba_down_key():
 
 
 def load_lua_into_mgba(win, lua_script):
-    if IS_MAC:
-        load_lua_mac(lua_script)
-        return
     try:
         import pyautogui
         import ctypes
@@ -295,41 +463,7 @@ def _window_pid(win):
 
 def position_windows(expected_mgba_count=2, mgba_pids=None):
     if IS_MAC:
-        hub_w = 580
-        applescript = f"""
-        tell application "Finder"
-            set screen_bounds to bounds of window of desktop
-            set sw to item 3 of screen_bounds
-            set sh to item 4 of screen_bounds
-        end tell
-        set top_y to 28
-        tell application "System Events"
-            if exists process "mGBA" then
-                tell process "mGBA"
-                    set game_wins to (every window whose name is not "Scripting")
-                    set win_count to count of game_wins
-                    if {expected_mgba_count} = 1 and win_count >= 1 then
-                        set emu_w to sw - {hub_w}
-                        if emu_w < 400 then set emu_w to 400
-                        set position of item 1 of game_wins to {{0, top_y}}
-                        set size of item 1 of game_wins to {{emu_w, sh - top_y}}
-                    else if {expected_mgba_count} >= 2 and win_count >= 2 then
-                        set emu_w to (sw - {hub_w}) div 2
-                        if emu_w < 320 then set emu_w to 320
-                        set position of item 1 of game_wins to {{0, top_y}}
-                        set size of item 1 of game_wins to {{emu_w, sh - top_y}}
-                        set position of item 2 of game_wins to {{emu_w + {hub_w}, top_y}}
-                        set size of item 2 of game_wins to {{emu_w, sh - top_y}}
-                    end if
-                end tell
-            end if
-        end tell
-        """
-        try:
-            subprocess.run(["osascript", "-e", applescript], check=False)
-        except Exception:
-            pass
-        return
+        return          # handled game by game in mac_start_game
 
     if not gw:
         return
@@ -416,12 +550,12 @@ def launch_run(profile_name, run_cfg, mode="local"):
         p1_rom = os.path.normpath(run_cfg.get("local_p1_rom") or run_cfg.get("p1_rom", ""))
         p2_rom = os.path.normpath(run_cfg.get("local_p2_rom") or run_cfg.get("p2_rom", ""))
         if not p1_rom or not os.path.exists(p1_rom):
-            picked1 = filedialog.askopenfilename(title=f"[{profile_name}] Select Player 1 ROM (Local)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
+            picked1 = pick_file(title=f"[{profile_name}] Select Player 1 ROM (Local)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
             if not picked1:
                 return
             p1_rom = os.path.normpath(picked1)
         if not p2_rom or not os.path.exists(p2_rom):
-            picked2 = filedialog.askopenfilename(title=f"[{profile_name}] Select Player 2 ROM (Local)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
+            picked2 = pick_file(title=f"[{profile_name}] Select Player 2 ROM (Local)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
             if not picked2:
                 return
             p2_rom = os.path.normpath(picked2)
@@ -436,7 +570,7 @@ def launch_run(profile_name, run_cfg, mode="local"):
     else:
         online_rom = os.path.normpath(run_cfg.get("online_rom") or run_cfg.get("p1_rom", ""))
         if not online_rom or not os.path.exists(online_rom):
-            picked = filedialog.askopenfilename(title=f"[{profile_name}] Select YOUR ROM (Online Host)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
+            picked = pick_file(title=f"[{profile_name}] Select YOUR ROM (Online Host)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
             if not picked:
                 return
             online_rom = os.path.normpath(picked)
@@ -450,38 +584,19 @@ def launch_run(profile_name, run_cfg, mode="local"):
         save_profiles(profiles_data)
 
     if IS_MAC:
-        app_bundle = None
-        if ".app/Contents/MacOS/" in mgba_exe:
-            prefix, _ = mgba_exe.split(".app/Contents/MacOS/", 1)
-            app_bundle = prefix + ".app"
-
-        def spawn_mac_mgba(rom_path, custom_save):
-            if app_bundle:
-                subprocess.Popen(
-                    ["open", "-n", "-a", app_bundle, rom_path, "--args", "-C", f"savegamePath={custom_save}"],
-                    start_new_session=True
-                )
-            else:
-                subprocess.Popen(
-                    [mgba_exe, "-C", f"savegamePath={custom_save}", rom_path],
-                    start_new_session=True
-                )
-
+        measure = tk.Tk()
+        sw = measure.winfo_screenwidth()
+        sh = max(650, measure.winfo_screenheight() - 60)
+        measure.destroy()
+        hub_w = 580
         if mode == "local":
-            spawn_mac_mgba(p1_rom, p1_save)
-            time.sleep(0.8)
-            spawn_mac_mgba(p2_rom, p2_save)
+            emu_w = max(320, (sw - hub_w) // 2)
+            games = [(p1_rom, p1_save, 0), (p2_rom, p2_save, emu_w + hub_w)]
         else:
-            spawn_mac_mgba(online_rom, online_save)
-
-        time.sleep(1.5)
-        # With two windows we cannot tell which one macOS will load into, so
-        # local mode keeps the shared script.
-        if mode == "local":
-            load_lua_mac(lua_script)
-        else:
-            load_lua_mac(prepare_instance_script(lua_script, online_save))
-        position_windows(expected_mgba_count=2 if mode == "local" else 1)
+            emu_w = max(400, sw - hub_w)
+            games = [(online_rom, online_save, 0)]
+        for rom, save, x in games:       # one window at a time, P1 first
+            mac_start_game(mgba_exe, rom, save, lua_script, x, 28, emu_w, sh)
 
         sys.argv = [hub_script, "--profile", profile_name, "--save", save_file, "--mode", mode]
         import importlib
@@ -554,16 +669,16 @@ class LauncherApp:
     def build_ui(self):
         hdr = tk.Frame(self.root, bg=self.bg_card, pady=10)
         hdr.pack(fill="x")
-        tk.Label(hdr, text="POKÉMON SOUL LINK LAUNCHER", font=("Segoe UI", 13, "bold"), bg=self.bg_card, fg=self.fg_title).pack()
+        tk.Label(hdr, text="POKÉMON SOUL LINK LAUNCHER", font=(UI_FONT, 13, "bold"), bg=self.bg_card, fg=self.fg_title).pack()
 
         emu_row = tk.Frame(hdr, bg=self.bg_card)
         emu_row.pack(pady=(4, 0))
-        self.lbl_mgba = tk.Label(emu_row, text="mGBA: Not Configured", font=("Segoe UI", 8), bg=self.bg_card, fg=self.fg_sub)
+        self.lbl_mgba = tk.Label(emu_row, text="mGBA: Not Configured", font=(UI_FONT, 8), bg=self.bg_card, fg=self.fg_sub)
         self.lbl_mgba.pack(side="left", padx=6)
         tk.Button(
             emu_row, text="Change mGBA",
             command=lambda: self.ensure_mgba_path(force=True),
-            bg="#45475a", fg="#ffffff", font=("Segoe UI", 8, "bold"), relief="flat", padx=6
+            bg="#d1d5db" if IS_MAC else "#45475a", fg="#11111b" if IS_MAC else "#ffffff", font=(UI_FONT, 8, "bold"), relief="flat", padx=6
         ).pack(side="left")
 
         body = tk.Frame(self.root, bg=self.bg_main, padx=18, pady=10)
@@ -575,18 +690,18 @@ class LauncherApp:
 
         l_top = tk.Frame(local_card, bg=self.bg_card)
         l_top.pack(fill="x", pady=(0, 4))
-        tk.Label(l_top, text="LOCAL 2-WINDOW RUNS", font=("Segoe UI", 9, "bold"), bg=self.bg_card, fg="#a6e3a1" if not IS_MAC else "#15803d").pack(side="left")
-        tk.Button(l_top, text="Delete", command=lambda: self.delete_run("local"), bg="#f38ba8", fg="#11111b", font=("Segoe UI", 8, "bold"), relief="flat", padx=8).pack(side="right", padx=(4, 0))
-        tk.Button(l_top, text="+ New Local Run", command=self.create_local_run, bg="#89b4fa", fg="#11111b", font=("Segoe UI", 8, "bold"), relief="flat", padx=8).pack(side="right")
+        tk.Label(l_top, text="LOCAL 2-WINDOW RUNS", font=(UI_FONT, 9, "bold"), bg=self.bg_card, fg="#a6e3a1" if not IS_MAC else "#15803d").pack(side="left")
+        tk.Button(l_top, text="Delete", command=lambda: self.delete_run("local"), bg="#f38ba8", fg="#11111b", font=(UI_FONT, 8, "bold"), relief="flat", padx=8).pack(side="right", padx=(4, 0))
+        tk.Button(l_top, text="+ New Local Run", command=self.create_local_run, bg="#89b4fa", fg="#11111b", font=(UI_FONT, 8, "bold"), relief="flat", padx=8).pack(side="right")
 
         self.local_run_var = tk.StringVar()
-        self.local_combo = ttk.Combobox(local_card, textvariable=self.local_run_var, state="readonly", font=("Segoe UI", 10))
+        self.local_combo = ttk.Combobox(local_card, textvariable=self.local_run_var, state="readonly", font=(UI_FONT, 10))
         self.local_combo.pack(fill="x", pady=(2, 8))
 
         tk.Button(
             local_card, text="▶ Launch Local 2-Window Co-Op",
             command=lambda: self.start_selected("local"),
-            bg="#a6e3a1", fg="#11111b", font=("Segoe UI", 10, "bold"), relief="flat", pady=7
+            bg="#a6e3a1", fg="#11111b", font=(UI_FONT, 10, "bold"), relief="flat", pady=7
         ).pack(fill="x")
 
         # --- SECTION 2: ONLINE P2P CO-OP ---
@@ -595,12 +710,12 @@ class LauncherApp:
 
         o_top = tk.Frame(online_card, bg=self.bg_card)
         o_top.pack(fill="x", pady=(0, 4))
-        tk.Label(o_top, text="ONLINE P2P RUNS (HOST / GUEST)", font=("Segoe UI", 9, "bold"), bg=self.bg_card, fg=self.fg_title).pack(side="left")
-        tk.Button(o_top, text="Delete", command=lambda: self.delete_run("online"), bg="#f38ba8", fg="#11111b", font=("Segoe UI", 8, "bold"), relief="flat", padx=8).pack(side="right", padx=(4, 0))
-        tk.Button(o_top, text="+ New Online Run", command=self.create_online_run, bg="#89b4fa", fg="#11111b", font=("Segoe UI", 8, "bold"), relief="flat", padx=8).pack(side="right")
+        tk.Label(o_top, text="ONLINE P2P RUNS (HOST / GUEST)", font=(UI_FONT, 9, "bold"), bg=self.bg_card, fg=self.fg_title).pack(side="left")
+        tk.Button(o_top, text="Delete", command=lambda: self.delete_run("online"), bg="#f38ba8", fg="#11111b", font=(UI_FONT, 8, "bold"), relief="flat", padx=8).pack(side="right", padx=(4, 0))
+        tk.Button(o_top, text="+ New Online Run", command=self.create_online_run, bg="#89b4fa", fg="#11111b", font=(UI_FONT, 8, "bold"), relief="flat", padx=8).pack(side="right")
 
         self.online_run_var = tk.StringVar()
-        self.online_combo = ttk.Combobox(online_card, textvariable=self.online_run_var, state="readonly", font=("Segoe UI", 10))
+        self.online_combo = ttk.Combobox(online_card, textvariable=self.online_run_var, state="readonly", font=(UI_FONT, 10))
         self.online_combo.pack(fill="x", pady=(2, 8))
 
         net_row = tk.Frame(online_card, bg=self.bg_card)
@@ -608,12 +723,12 @@ class LauncherApp:
         tk.Button(
             net_row, text="🌐 Host Online (P1)",
             command=lambda: self.start_selected("host"),
-            bg="#cba6f7", fg="#11111b", font=("Segoe UI", 10, "bold"), relief="flat", pady=7
+            bg="#cba6f7", fg="#11111b", font=(UI_FONT, 10, "bold"), relief="flat", pady=7
         ).pack(side="left", fill="x", expand=True, padx=(0, 4))
         tk.Button(
             net_row, text="🔗 Join Online (P2)",
             command=self.start_guest_join,
-            bg="#f9e2af", fg="#11111b", font=("Segoe UI", 10, "bold"), relief="flat", pady=7
+            bg="#f9e2af", fg="#11111b", font=(UI_FONT, 10, "bold"), relief="flat", pady=7
         ).pack(side="left", fill="x", expand=True, padx=(4, 0))
 
         self.refresh_run_list()
@@ -650,9 +765,9 @@ class LauncherApp:
                 f"Please select your {target_label} emulator.\n\nThis will be saved permanently so you won't be asked again."
             )
         if IS_MAC:
-            picked = filedialog.askopenfilename(title="Select mGBA.app", initialdir="/Applications")
+            picked = pick_file(title="Select mGBA.app", initialdir="/Applications", app=True)
         else:
-            picked = filedialog.askopenfilename(title="Locate mGBA.exe", filetypes=(("mGBA Executable", "mGBA.exe"), ("All Executables", "*.exe")))
+            picked = pick_file(title="Locate mGBA.exe", filetypes=(("mGBA Executable", "mGBA.exe"), ("All Executables", "*.exe")))
 
         resolved = resolve_mgba_binary(picked)
         if resolved and os.path.exists(resolved):
@@ -698,10 +813,10 @@ class LauncherApp:
             messagebox.showwarning("Duplicate Name", f"A run named '{name}' already exists.")
             return
 
-        p1_rom = filedialog.askopenfilename(title=f"[{name}] Select Player 1 ROM (Local)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
+        p1_rom = pick_file(title=f"[{name}] Select Player 1 ROM (Local)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
         if not p1_rom:
             return
-        p2_rom = filedialog.askopenfilename(title=f"[{name}] Select Player 2 ROM (Local)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
+        p2_rom = pick_file(title=f"[{name}] Select Player 2 ROM (Local)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
         if not p2_rom:
             return
 
@@ -733,7 +848,7 @@ class LauncherApp:
             messagebox.showwarning("Duplicate Name", f"A run named '{name}' already exists.")
             return
 
-        online_rom = filedialog.askopenfilename(title=f"[{name}] Select YOUR ROM (Online Host)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
+        online_rom = pick_file(title=f"[{name}] Select YOUR ROM (Online Host)", filetypes=(("GB/GBC/GBA ROMs", "*.gb *.gbc *.gba"), ("All Files", "*.*")))
         if not online_rom:
             return
 
@@ -758,7 +873,7 @@ class LauncherApp:
 
         if not messagebox.askyesno(
             "Delete Run",
-            f"Delete '{name}' and its associated emulator .sav files and project .json file?\\n\\n"
+            f"Delete '{name}' and its associated emulator .sav files and project .json file?\n\n"
             "This cannot be undone."
         ):
             return
@@ -832,8 +947,8 @@ class LauncherApp:
         if failures:
             messagebox.showwarning(
                 "Run Deleted With File Errors",
-                "The run entry was deleted, but some files could not be removed:\\n\\n"
-                + "\\n".join(failures)
+                "The run entry was deleted, but some files could not be removed:\n\n"
+                + "\n".join(failures)
             )
         else:
             messagebox.showinfo(
@@ -868,6 +983,8 @@ if __name__ == "__main__":
         soullink_hub.SoulLinkHubApp(hub_root)
         hub_root.mainloop()
     else:
+        import faulthandler                  # records hard crashes, which print no normal Python error
+        faulthandler.enable(open(os.path.join(APP_DATA_DIR, "crash.log"), "a", encoding="utf-8"))
         root = tk.Tk()
         LauncherApp(root)
         root.mainloop()
